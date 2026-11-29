@@ -1,191 +1,194 @@
-// Boot and the game loop. ?shot=collapse|bridge|demolition|vehicle&seed=N
-// paints one staged scene and sets window.__shotReady (the harness calls
-// it twice so the frame is settled); without ?shot this is the playable
-// game: title screen, then play, with a fixed-step simulation underneath.
-import { FIELD, GRAVITY, STEP, TOOLS } from './config.js';
-import { createEngine } from './engine.js';
-import { createTools } from './tools.js';
-import { createChallenges } from './challenges.js';
-import { createParticles } from './particles.js';
-import { createAudio } from './audio.js';
-import { createInput } from './input.js';
-import { draw, toolbarHit } from './render.js';
+// Boot + game loop + ?shot= staging. One job: own the game object, step the
+// sim at a fixed 60 Hz, render every frame, and drain engine events into
+// sound and particles. In ?shot= mode it stages, steps synchronously, paints
+// once, and sets window.__shotReady — the screenshot is that exact frame.
+
+import { WORLD_W, WORLD_H, DT } from './config.js';
+import { makeRng } from './random.js';
+import { createWorld, stepWorld, bodyCount, pointCount, triggerQuake } from './engine.js';
+import { createParticles, stepParticles, burstDust, burstSplinters, burstBlast } from './particles.js';
+import { createAudio, playEvent } from './audio.js';
+import { createToolbelt, checkTnt } from './tools.js';
+import { createChallenges, setMode, buildFortress, updateChallenges } from './challenges.js';
+import { createInput, bindInput, buildToolbar, refreshToolbar } from './input.js';
+import { drawFrame, makeClouds } from './render.js';
 import { stageShot } from './shots.js';
-import { createRandom } from './random.js';
+import { materialById, spawnMaterial } from './materials.js';
 
-const params = new URLSearchParams(location.search);
-const seed = Number(params.get('seed') ?? '1') || 1;
-const shot = params.get('shot');
-const canvas = document.querySelector('#game');
-const ctx = canvas.getContext('2d');
-const status = document.querySelector('#status');
-
-const engine = createEngine();
-const tools = createTools(engine);
-const challenges = createChallenges(engine, tools);
-const particles = createParticles();
-const audio = createAudio();
-
-const world = {
-  engine, tools, challenges, particles,
-  screen: 'title', paused: false, muted: false,
-  time: 0, shake: 0, mouse: { x: FIELD.width / 2, y: 200 },
-};
-
-let dpr = 1;
-
-function paint() {
-  const rect = canvas.getBoundingClientRect();
-  const scale = Math.min(rect.width / FIELD.width, rect.height / FIELD.height);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, rect.width, rect.height);
-  ctx.translate((rect.width - FIELD.width * scale) / 2, (rect.height - FIELD.height * scale) / 2);
-  ctx.scale(scale, scale);
-  draw(ctx, world);
+function params() {
+  return new URLSearchParams(window.location.search);
 }
 
-function resize() {
-  dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  canvas.width = Math.max(1, Math.round(rect.width * dpr));
-  canvas.height = Math.max(1, Math.round(rect.height * dpr));
-  paint();
-}
-
-let lastThud = 0;
-let lastCrack = 0;
-
-function handleEvents(events, now) {
-  for (const b of events.broken) {
-    particles.splinters(b.x, b.y, '#b07a3f', 8);
-    if (now - lastCrack > 0.12) { audio.crack(); lastCrack = now; }
-  }
-  for (const im of events.impacts) {
-    if (im.mag > 420) {
-      particles.dust(im.x, im.y, 5);
-      if (now - lastThud > 0.1) { audio.thud(im.mag); lastThud = now; }
+function drainEvents(game) {
+  const evs = game.world.events;
+  game.world.events = [];
+  for (const ev of evs) {
+    if (ev.type === 'thud') playEvent(game.audio, ev);
+    else if (ev.type === 'crack') {
+      playEvent(game.audio, ev);
+      burstSplinters(game.particles, ev.x, ev.y, 7, '#c99a4b');
+    } else if (ev.type === 'splinters') {
+      burstSplinters(game.particles, ev.x, ev.y, 10, '#c99a4b');
+    } else if (ev.type === 'boom' || ev.type === 'blast') {
+      playEvent(game.audio, { type: 'boom' });
+      burstBlast(game.particles, ev.x, ev.y);
+      burstDust(game.particles, ev.x, ev.y, 8);
     }
   }
-  for (const e of events.exploded) {
-    particles.explosion(e.x, e.y);
-    audio.boom();
-    world.shake = 1;
-  }
-  for (const p of events.popped) particles.smoke(p.x, p.y, 6);
 }
 
-function simulate(dt) {
-  tools.update(dt);
-  const env = {
-    gravity: GRAVITY * tools.state.gravity,
-    wind: tools.state.wind.t > 0 ? tools.state.wind.x : 0,
-    quake: tools.state.quake,
-    time: world.time,
+function resetScene(game) {
+  const ch = game.challenges;
+  game.world.bodies = [];
+  game.world.gravityDir = 1;
+  game.world.wind = 0;
+  game.world.quake = 0;
+  // In ?shot= mode the stage function owns the scene; don't add starter props.
+  if (game.shotMode) {
+    refreshToolbar(game);
+    return;
+  }
+  if (ch.mode === 'free') {
+    game.world.bodies.push(spawnMaterial(materialById('rubber'), 300, 560, 0));
+    const beam = spawnMaterial(materialById('wood'), 980, 600, 0.1);
+    game.world.bodies.push(beam);
+  } else if (ch.mode === 'demolition') {
+    buildFortress(ch);
+  }
+  refreshToolbar(game);
+}
+
+function updateStatusBar(game) {
+  const bar = document.getElementById('statusbar');
+  if (!bar) return;
+  const g = game.world.gravityDir === 1 ? 'DOWN' : 'UP';
+  bar.innerHTML =
+    `<span>100 px = 1 m</span><span>bodies ${bodyCount(game.world)} · points ${pointCount(game.world)}</span><span>GRAVITY: ${g}${game.toolbelt.paused ? ' · PAUSED' : ''}</span>`;
+}
+
+function boot() {
+  const seed = Number(params().get('seed') || '1');
+  const rng = makeRng(seed);
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const world = createWorld(rng);
+  const particles = createParticles(rng);
+  const audio = createAudio();
+  const game = {
+    canvas,
+    ctx,
+    world,
+    rng,
+    particles,
+    audio,
+    clouds: makeClouds(rng),
+    toolbelt: null,
+    challenges: null,
+    shotMode: null,
   };
-  const events = engine.step(dt, env);
-  handleEvents(events, world.time);
-  challenges.update(dt);
-  particles.update(dt);
-  if (world.shake > 0) world.shake = Math.max(0, world.shake - dt * 1.5);
-  world.time += dt;
-}
+  game.toolbelt = createToolbelt(world, {
+    particles,
+    audio,
+    hooks: {
+      beforeFire() {
+        const ch = game.challenges;
+        if (ch.mode === 'demolition') {
+          if (ch.shotsLeft <= 0) return false;
+          ch.shotsLeft--;
+          ch.status = `Shots ${ch.shotsLeft}`;
+          refreshToolbar(game);
+        }
+        return true;
+      },
+    },
+  });
+  game.challenges = createChallenges(world, {
+    particles,
+    audio,
+    hooks: {
+      onMode() {
+        resetScene(game);
+      },
+    },
+  });
+  game.resetScene = () => resetScene(game);
+  const input = createInput(game);
+  bindInput(input);
+  buildToolbar(game);
+  setMode(game.challenges, 'free');
+  resetScene(game);
 
-function runGame() {
-  challenges.setMode('free');
-  let last = performance.now();
-  let acc = 0;
-  function frame(now) {
-    const elapsed = Math.min(0.1, (now - last) / 1000);
-    last = now;
-    if (!world.paused) {
-      acc += elapsed;
-      while (acc >= STEP) {
-        simulate(STEP);
-        acc -= STEP;
+  const shot = params().get('shot');
+  game.shotMode = shot || null;
+  if (shot) {
+    // Staged screenshot: deterministic build, fixed steps, one painted frame.
+    const plan = stageShot(game, shot);
+    if (plan) {
+      for (let i = 0; i < plan.steps; i++) {
+        stepWorld(world);
+        checkTnt(world, game.toolbelt.fx);
+        drainEvents(game);
       }
-    }
-    paint();
-    requestAnimationFrame(frame);
-  }
-  requestAnimationFrame(frame);
-  setInterval(() => {
-    const ch = challenges.state;
-    const mode = ch.mode === 'free' ? 'Free play' : ch.mode;
-    status.textContent = `${mode} · ${engine.bodies.filter((b) => b.alive).length} bodies · tool ${tools.state.tool} · ${tools.state.material}`;
-  }, 1000);
-}
-
-function onToolbar(x, y) {
-  const hit = toolbarHit(x, y);
-  if (!hit) return false;
-  if (hit.type === 'tool') tools.selectTool(hit.id);
-  else if (hit.type === 'material') tools.selectMaterial(hit.id);
-  else if (hit.type === 'mode') challenges.setMode(hit.id);
-  else if (hit.type === 'action') {
-    const mode = challenges.state.mode;
-    if (mode === 'tower' || mode === 'bridge') challenges.start();
-    if (mode === 'demolition') tools.selectTool('cannon');
-  } else if (hit.type === 'button') {
-    if (hit.id === 'undo') tools.undo();
-    if (hit.id === 'clear') tools.clearAll();
-    if (hit.id === 'pause') world.paused = !world.paused;
-    if (hit.id === 'mute') world.muted = audio.toggleMute();
-  }
-  return true;
-}
-
-const input = createInput(canvas, {
-  onDown(x, y) {
-    audio.unlock();
-    if (world.screen === 'title') {
-      world.screen = 'play';
+      if (plan.quakeAt >= 0) {
+        triggerQuake(world, 2);
+        for (let i = 0; i < plan.extra; i++) {
+          stepWorld(world);
+          checkTnt(world, game.toolbelt.fx);
+          drainEvents(game);
+        }
+      }
+      stepParticles(particles, 1 / 60);
+      updateChallenges(game.challenges, 0);
+      drawFrame(ctx, game);
+      updateStatusBar(game);
+      refreshToolbar(game);
+      document.getElementById('status').textContent = `TUMBLEYARD — ${shot} shot ready`;
+      window.__shotReady = true;
       return;
     }
-    if (y < 72 && onToolbar(x, y)) return;
-    if (world.paused) return;
-    const result = tools.onDown(x, y, () => challenges.canFire());
-    if (result === 'fired') challenges.noteShot();
-  },
-  onMove(x, y) {
-    world.mouse = { x, y };
-    tools.onMove(x, y);
-  },
-  onUp(x, y) {
-    tools.onUp(x, y);
-  },
-  onKey(key) {
-    if (key >= '1' && key <= '9') tools.selectTool(TOOLS[Number(key) - 1]);
-    else if (key === '0') tools.selectTool(TOOLS[9]);
-    else if (key === ' ') { world.paused = !world.paused; }
-    else if (key === 'p') world.paused = !world.paused;
-    else if (key === 'u') tools.undo();
-    else if (key === 'r') challenges.setMode(challenges.state.mode);
-    else if (key === 'm') world.muted = audio.toggleMute();
-    else if (key === 'g') tools.state.gravity *= -1;
-    else if (key === 'q') tools.state.quake = 1;
-  },
-});
-
-window.addEventListener('resize', () => { resize(); input.fit(); });
-
-if (shot) {
-  const random = createRandom(seed);
-  const realRandom = Math.random;
-  Math.random = random;
-  const result = stageShot(shot, world);
-  Math.random = realRandom;
-  if (result) {
-    world.screen = 'play';
-    world.time = result.time;
-    world.shake = 0;
   }
-  resize();
-  paint();
-  paint();
-  window.__shotReady = true;
-  document.title = `TUMBLEYARD shot: ${shot}`;
-} else {
-  resize();
-  input.fit();
-  runGame();
+
+  // Live game loop: fixed-step accumulator, render every frame.
+  let last = performance.now();
+  let acc = 0;
+  let lastScore = -1;
+  let lastStatus = '';
+  document.getElementById('status').textContent = 'TUMBLEYARD — 14-material physics sandbox. Keys 1-0 pick tools.';
+  function frame(now) {
+    requestAnimationFrame(frame);
+    let dt = (now - last) / 1000;
+    last = now;
+    if (dt > 0.25) dt = 0.25;
+    const tb = game.toolbelt;
+    if (!tb.paused) {
+      acc += game.toolbelt.slowmo ? dt * 0.5 : dt;
+      let n = 0;
+      while (acc >= DT && n < 4) {
+        stepWorld(world);
+        checkTnt(world, game.toolbelt.fx);
+        drainEvents(game);
+        acc -= DT;
+        n++;
+      }
+      // Challenge scoring runs on the stepped time.
+      const ch = game.challenges;
+      if (ch.mode === 'tower' || ch.mode === 'bridge' || ch.mode === 'demolition') {
+        updateChallenges(ch, dt);
+      }
+    }
+    stepParticles(particles, dt);
+    drawFrame(ctx, game);
+    updateStatusBar(game);
+    if (game.challenges.score !== lastScore || game.challenges.status !== lastStatus) {
+      lastScore = game.challenges.score;
+      lastStatus = game.challenges.status;
+      refreshToolbar(game);
+      document.getElementById('status').textContent =
+        `TUMBLEYARD — ${game.challenges.mode} score ${lastScore}. ${game.challenges.status}`;
+    }
+  }
+  // The live loop needs updateChallenges; it is imported at the top.
+  requestAnimationFrame(frame);
 }
+
+boot();

@@ -1,536 +1,430 @@
-// Everything the player sees: sky, yard, bodies with procedural textures,
-// stress glow, particles, the toolbar, and the title/pause overlays.
-// hit(x, y) answers which toolbar control a click landed on, so main.js
-// never duplicates the layout math.
-import { FIELD, FONT, GAP, MATERIAL_ORDER, PALETTE, TOOLS } from './config.js';
-import { MATERIALS } from './materials.js';
+// Canvas rendering: sky, ground, bodies with procedural textures, stress
+// heat-glow, particles, ghost preview, aim dots, and challenge markers.
+// One job: turn the world state into a picture. It never mutates the sim.
 
-const TOOL_LABELS = {
-  beam: 'Beam', ball: 'Part', grab: 'Grab', erase: 'Erase', pin: 'Pin',
-  rotate: 'Rotate', wind: 'Wind', quake: 'Quake', gravity: 'Gravity', cannon: 'Cannon',
-};
-const MODE_LABELS = { free: 'Free play', tower: 'Tower', bridge: 'Bridge', demolition: 'Demolition' };
+import { WORLD_W, WORLD_H, GROUND_Y, GAP_LEFT, GAP_RIGHT, TOWER_PAD, SKY, CANNON_POS, clamp } from './config.js';
+import { trajectoryDots } from './tools.js';
+import { drawParticles } from './particles.js';
 
-function rects() {
-  const tools = TOOLS.map((id, i) => ({ type: 'tool', id, x: 8 + i * 66, y: 8, w: 62, h: 28 }));
-  const modes = Object.keys(MODE_LABELS).map((id, i) => ({ type: 'mode', id, x: 684 + i * 78, y: 8, w: 74, h: 28 }));
-  const action = { type: 'action', id: 'action', x: 1004, y: 8, w: 96, h: 28 };
-  const materials = MATERIAL_ORDER.map((key, i) => ({ type: 'material', id: key, x: 8 + i * 46, y: 42, w: 42, h: 22 }));
-  const buttons = [
-    { type: 'button', id: 'undo', x: 1116, y: 8, w: 48, h: 28 },
-    { type: 'button', id: 'clear', x: 1168, y: 8, w: 48, h: 28 },
-    { type: 'button', id: 'pause', x: 1220, y: 8, w: 48, h: 28 },
-    { type: 'button', id: 'mute', x: 1116, y: 42, w: 48, h: 22 },
-  ];
-  return { tools, modes, action, materials, buttons };
-}
-
-export function toolbarHit(x, y) {
-  const r = rects();
-  for (const group of [r.tools, r.modes, r.materials, r.buttons]) {
-    for (const b of group) {
-      if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return b;
-    }
+// Seeded clouds, made once per page load so the sky never flickers.
+export function makeClouds(rng) {
+  const clouds = [];
+  for (let i = 0; i < 6; i++) {
+    clouds.push({ x: 40 + rng() * 1200, y: 60 + rng() * 130, s: 0.7 + rng() * 0.9 });
   }
-  if (x >= r.action.x && x <= r.action.x + r.action.w && y >= r.action.y && y <= r.action.y + r.action.h) return r.action;
-  return null;
+  return clouds;
 }
 
-function drawButton(ctx, b, label, active, disabled) {
-  ctx.fillStyle = disabled ? '#232b3d' : active ? PALETTE.accent : PALETTE.panel;
-  ctx.strokeStyle = PALETTE.panelEdge;
+function drawSky(ctx, game) {
+  const g = ctx.createLinearGradient(0, 0, 0, WORLD_H);
+  g.addColorStop(0, SKY.top);
+  g.addColorStop(0.55, SKY.mid);
+  g.addColorStop(1, SKY.low);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+  // Sun with a soft radial halo (a flat alpha disc reads as a grey moon).
+  const halo = ctx.createRadialGradient(1080, 110, 30, 1080, 110, 86);
+  halo.addColorStop(0, 'rgba(255, 215, 106, 0.4)');
+  halo.addColorStop(1, 'rgba(255, 215, 106, 0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(1080, 110, 86, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = SKY.sun;
+  ctx.beginPath();
+  ctx.arc(1080, 110, 42, 0, Math.PI * 2);
+  ctx.fill();
+  // Clouds.
+  ctx.fillStyle = 'rgba(235, 240, 250, 0.85)';
+  for (const c of game.clouds) {
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, 46 * c.s, 15 * c.s, 0, 0, Math.PI * 2);
+    ctx.ellipse(c.x + 30 * c.s, c.y + 4, 30 * c.s, 11 * c.s, 0, 0, Math.PI * 2);
+    ctx.ellipse(c.x - 32 * c.s, c.y + 5, 28 * c.s, 10 * c.s, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Distant hills.
+  ctx.fillStyle = SKY.hillFar;
+  ctx.beginPath();
+  ctx.moveTo(0, 620);
+  ctx.quadraticCurveTo(320, 540, 640, 610);
+  ctx.quadraticCurveTo(960, 660, 1280, 585);
+  ctx.lineTo(1280, 702);
+  ctx.lineTo(0, 702);
+  ctx.fill();
+  ctx.fillStyle = SKY.hillNear;
+  ctx.beginPath();
+  ctx.moveTo(0, 640);
+  ctx.quadraticCurveTo(400, 590, 800, 635);
+  ctx.quadraticCurveTo(1060, 660, 1280, 630);
+  ctx.lineTo(1280, 702);
+  ctx.lineTo(0, 702);
+  ctx.fill();
+}
+
+function drawGround(ctx) {
+  // Dirt band.
+  ctx.fillStyle = SKY.dirt;
+  ctx.fillRect(0, GROUND_Y, WORLD_W, WORLD_H - GROUND_Y);
+  ctx.fillStyle = SKY.dirtDark;
+  ctx.fillRect(0, GROUND_Y + 34, WORLD_W, 4);
+  // Grass lip.
+  ctx.fillStyle = SKY.grass;
+  ctx.fillRect(0, GROUND_Y - 4, WORLD_W, 8);
+  ctx.fillStyle = SKY.grassLight;
+  for (let x = 8; x < WORLD_W; x += 26) {
+    ctx.fillRect(x, GROUND_Y - 10, 3, 8);
+  }
+  // The gap: a dark pit in the dirt.
+  ctx.fillStyle = SKY.gap;
+  ctx.fillRect(GAP_LEFT, GROUND_Y - 2, GAP_RIGHT - GAP_LEFT, 64);
+  ctx.strokeStyle = '#f5b942';
+  ctx.setLineDash([8, 6]);
+  ctx.lineWidth = 2;
+  ctx.strokeRect(GAP_LEFT + 2, GROUND_Y + 2, GAP_RIGHT - GAP_LEFT - 4, 56);
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#f5b942';
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('6 m GAP', (GAP_LEFT + GAP_RIGHT) / 2, GROUND_Y + 34);
+}
+
+function drawTowerPad(ctx, game) {
+  if (game.challenges.mode !== 'tower') return;
+  ctx.strokeStyle = '#f5b942';
+  ctx.setLineDash([8, 6]);
+  ctx.lineWidth = 2;
+  ctx.strokeRect(TOWER_PAD.x, TOWER_PAD.y, TOWER_PAD.w, TOWER_PAD.h);
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#f5b942';
+  ctx.font = 'bold 14px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('TOWER PAD — build inside the lines', TOWER_PAD.x + TOWER_PAD.w / 2, TOWER_PAD.y - 8);
+}
+
+function drawCannon(ctx, game) {
+  const { x, y } = CANNON_POS;
+  const aim = game.toolbelt.aim;
+  const ang = aim ? Math.atan2(aim.y - y, aim.x - x) : -0.5;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(ang);
+  ctx.fillStyle = '#2c2c38';
+  ctx.fillRect(0, -11, 52, 22);
+  ctx.fillStyle = '#45455a';
+  ctx.fillRect(40, -13, 12, 26);
+  ctx.restore();
+  ctx.fillStyle = '#1d1d24';
+  ctx.beginPath();
+  ctx.arc(x, y, 24, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#45455a';
+  ctx.beginPath();
+  ctx.arc(x, y, 14, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#dbe4f5';
+  ctx.beginPath();
+  ctx.arc(x, y, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#8fa0bd';
+  ctx.font = 'bold 11px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('CANNON', x, y + 42);
+}
+
+// --- materials -----------------------------------------------------------
+
+function strainOf(body) {
+  let s = 0;
+  for (const l of body.links) s = Math.max(s, l.strain / (l.maxStrain || 1));
+  return s;
+}
+
+function heatColor(mat, strain) {
+  // As stress rises the material glows toward red.
+  const t = clamp((strain - 0.35) / 0.65, 0, 1);
+  if (t <= 0) return mat.color;
+  const r = Math.round(0xc9 + (0xe5 - 0xc9) * t);
+  const g = Math.round(0x9a * (1 - t) + 0x48 * t);
+  const b = Math.round(0x4b * (1 - t) + 0x4d * t);
+  return `rgb(${r},${g},${b})`;
+}
+
+function drawBeam(ctx, body) {
+  const [a, b] = body.points;
+  const mat = body.data.mat;
+  const s = strainOf(body);
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  const ang = Math.atan2(dy, dx);
+  ctx.save();
+  ctx.translate((a.x + b.x) / 2, (a.y + b.y) / 2);
+  ctx.rotate(ang);
+  if (s > 0.55) {
+    ctx.shadowColor = '#ff3b30';
+    ctx.shadowBlur = 18 * s;
+  }
+  ctx.fillStyle = heatColor(mat, s);
+  ctx.fillRect(-len / 2, -7, len, 14);
+  ctx.strokeStyle = mat.dark;
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(-len / 2, -7, len, 14);
+  // Grain / rivets.
+  ctx.strokeStyle = 'rgba(0,0,0,0.28)';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.roundRect(b.x, b.y, b.w, b.h, 5);
-  ctx.fill();
+  ctx.moveTo(-len / 2 + 6, -2);
+  ctx.lineTo(len / 2 - 6, -2);
+  ctx.moveTo(-len / 2 + 6, 3);
+  ctx.lineTo(len / 2 - 6, 3);
   ctx.stroke();
-  ctx.fillStyle = active ? '#1a2233' : disabled ? PALETTE.muted : PALETTE.text;
-  ctx.font = `600 ${b.h >= 28 ? 12 : 11}px ${FONT}`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(label, b.x + b.w / 2, b.y + b.h / 2 + 0.5);
-}
-
-function drawToolbar(ctx, world) {
-  const { tools, challenges } = world;
-  const r = rects();
-  ctx.fillStyle = 'rgba(14, 20, 32, 0.88)';
-  ctx.fillRect(0, 0, FIELD.width, 70);
-  ctx.fillStyle = PALETTE.panelEdge;
-  ctx.fillRect(0, 70, FIELD.width, 1);
-  for (const b of r.tools) drawButton(ctx, b, TOOL_LABELS[b.id], tools.state.tool === b.id);
-  for (const b of r.modes) drawButton(ctx, b, MODE_LABELS[b.id], challenges.state.mode === b.id);
-  const mode = challenges.state.mode;
-  const actionLabel = mode === 'free' ? '—' : mode === 'tower' ? (challenges.state.phase === 'build' ? 'TEST' : 'Testing…') : mode === 'bridge' ? (challenges.state.phase === 'build' ? 'DRIVE' : 'Driving…') : `Shots ${challenges.state.shotsLeft}`;
-  drawButton(ctx, r.action, actionLabel, false, mode === 'free' || challenges.state.phase !== 'build');
-  for (const b of r.materials) {
-    const m = MATERIALS[b.id];
-    ctx.fillStyle = m.color;
-    ctx.strokeStyle = tools.state.material === b.id ? PALETTE.accent : PALETTE.panelEdge;
-    ctx.lineWidth = tools.state.material === b.id ? 2.5 : 1;
+  if (mat.id === 'steel') {
+    ctx.fillStyle = '#d7dde8';
     ctx.beginPath();
-    ctx.roundRect(b.x, b.y, b.w, b.h, 4);
+    ctx.arc(-len / 2 + 10, 0, 2.5, 0, Math.PI * 2);
+    ctx.arc(len / 2 - 10, 0, 2.5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.stroke();
-  }
-  for (const b of r.buttons) {
-    const label = b.id === 'undo' ? 'Undo' : b.id === 'clear' ? 'Clear' : b.id === 'pause' ? (world.paused ? 'Play' : 'Pause') : (world.muted ? 'Unmute' : 'Mute');
-    drawButton(ctx, b, label, false);
-  }
-  ctx.fillStyle = PALETTE.text;
-  ctx.font = `600 12px ${FONT}`;
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  const m = MATERIALS[tools.state.material];
-  ctx.fillText(`${m.label} · ${TOOL_LABELS[tools.state.tool]}`, 664, 48);
-  const ch = challenges.state;
-  const scoreLine = ch.mode === 'free' ? 'Build anything. Break everything.' : `${MODE_LABELS[ch.mode]} · score ${ch.score}${ch.mode === 'tower' ? ' m' : '%'} · best ${challenges.best[ch.mode] ?? 0}${ch.mode === 'tower' ? ' m' : '%'}`;
-  ctx.fillStyle = PALETTE.accent;
-  ctx.fillText(scoreLine, 664, 64);
-  if (ch.message) {
-    ctx.fillStyle = PALETTE.text;
-    ctx.font = `600 13px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.fillText(ch.message, FIELD.width / 2, 92);
-  }
-}
-
-function drawSky(ctx, time) {
-  const grad = ctx.createLinearGradient(0, 0, 0, FIELD.height);
-  grad.addColorStop(0, PALETTE.skyTop);
-  grad.addColorStop(1, PALETTE.skyBottom);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  ctx.fillStyle = PALETTE.sun;
-  ctx.beginPath();
-  ctx.arc(1120, 84, 34, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.globalAlpha = 0.25;
-  ctx.beginPath();
-  ctx.arc(1120, 84, 52, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.globalAlpha = 1;
-  ctx.fillStyle = PALETTE.cloud;
-  for (let i = 0; i < 5; i += 1) {
-    const cx = ((i * 263 + 90 + time * 6) % 1400) - 60;
-    const cy = 70 + (i * 37) % 90;
-    ctx.globalAlpha = 0.85;
-    ctx.beginPath();
-    ctx.ellipse(cx, cy, 46, 14, 0, 0, Math.PI * 2);
-    ctx.ellipse(cx + 30, cy + 4, 32, 11, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  ctx.globalAlpha = 1;
-  ctx.fillStyle = '#2c4a72';
-  ctx.beginPath();
-  ctx.ellipse(220, FIELD.groundY, 340, 60, 0, Math.PI, 0);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.ellipse(1050, FIELD.groundY, 380, 72, 0, Math.PI, 0);
-  ctx.fill();
-}
-
-function drawGround(ctx, world) {
-  ctx.fillStyle = PALETTE.ground;
-  ctx.fillRect(0, FIELD.groundY, FIELD.width, FIELD.height - FIELD.groundY);
-  ctx.fillStyle = PALETTE.groundTop;
-  ctx.fillRect(0, FIELD.groundY, FIELD.width, 8);
-  ctx.fillStyle = PALETTE.pit;
-  ctx.fillRect(GAP.x0, FIELD.groundY, GAP.x1 - GAP.x0, FIELD.height - FIELD.groundY);
-  ctx.strokeStyle = '#ffd76a';
-  ctx.lineWidth = 2;
-  ctx.setLineDash([8, 6]);
-  ctx.strokeRect(GAP.x0 + 2, FIELD.groundY + 2, GAP.x1 - GAP.x0 - 4, FIELD.height - FIELD.groundY - 4);
-  ctx.setLineDash([]);
-  ctx.fillStyle = '#ffd76a';
-  ctx.font = `600 12px ${FONT}`;
-  ctx.textAlign = 'center';
-  ctx.fillText('6 m GAP', (GAP.x0 + GAP.x1) / 2, FIELD.groundY + 22);
-  if (world.challenges.state.mode === 'tower') {
-    ctx.strokeStyle = PALETTE.accent;
-    ctx.setLineDash([6, 5]);
-    ctx.lineWidth = 2;
-    ctx.strokeRect(900, FIELD.groundY - 320, 300, 320);
-    ctx.setLineDash([]);
-    ctx.fillStyle = PALETTE.accent;
-    ctx.font = `600 12px ${FONT}`;
-    ctx.fillText('TOWER PAD — build inside the lines', 1050, FIELD.groundY - 326);
-  }
-  ctx.fillStyle = '#c9a86a';
-  ctx.font = `600 11px ${FONT}`;
-  ctx.textAlign = 'left';
-  ctx.fillText('100 px = 1 m', 12, FIELD.groundY + 22);
-}
-
-function bodyCenterAngle(engine, body) {
-  const pts = body.pts.map((pi) => engine.points[pi]);
-  const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
-  const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
-  const angle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
-  return { cx, cy, angle, pts };
-}
-
-function drawBox(ctx, engine, body) {
-  const m = MATERIALS[body.mat];
-  const { cx, cy, angle } = bodyCenterAngle(engine, body);
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(angle);
-  const w = body.w;
-  const h = body.h;
-  ctx.fillStyle = m.color;
-  ctx.strokeStyle = m.dark;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.roundRect(-w / 2, -h / 2, w, h, 4);
-  ctx.fill();
-  ctx.stroke();
-  if (body.mat === 'stone' || body.mat === 'ice') {
-    ctx.fillStyle = m.dark;
-    for (let i = 0; i < 5; i += 1) {
-      const sx = -w / 2 + 8 + ((i * 13) % (w - 16));
-      const sy = -h / 2 + 8 + ((i * 17) % (h - 16));
-      ctx.fillRect(sx, sy, 3, 3);
-    }
-  }
-  if (body.mat === 'glass') {
-    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(-w / 2 + 10, h / 2 - 8);
-    ctx.lineTo(w / 2 - 18, -h / 2 + 8);
-    ctx.stroke();
-  }
-  if (body.mat === 'tnt') {
-    ctx.fillStyle = '#fff';
-    ctx.font = `700 ${Math.min(15, h * 0.4)}px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('TNT', 0, 1);
-  }
-  if (body.mat === 'magnet') {
-    ctx.fillStyle = '#f5f5f5';
-    ctx.fillRect(-w / 2 + 3, -h / 2 + 3, w / 2 - 3, h - 6);
-    ctx.fillStyle = '#c0392b';
-    ctx.font = `700 13px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('N', -w / 4, 0);
-    ctx.fillText('S', w / 4, 0);
-  }
-  if (body.mat === 'sand') {
-    ctx.strokeStyle = m.dark;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(-w / 2 + 6, 0);
-    ctx.lineTo(w / 2 - 6, 0);
-    ctx.stroke();
   }
   ctx.restore();
 }
 
-function drawBall(ctx, engine, body) {
-  const m = MATERIALS[body.mat];
-  const p = engine.points[body.pts[0]];
-  const r = body.r;
-  if (body.mat === 'balloon') {
-    ctx.strokeStyle = '#d9c08a';
-    ctx.lineWidth = 1.5;
+function drawBox(ctx, body) {
+  const mat = body.data.mat;
+  const s = strainOf(body);
+  const cx = (body.points[0].x + body.points[2].x) / 2;
+  const cy = (body.points[0].y + body.points[2].y) / 2;
+  const w = body.data.w;
+  const h = body.data.h;
+  const ang = Math.atan2(body.points[1].y - body.points[0].y, body.points[1].x - body.points[0].x);
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(ang);
+  if (s > 0.55) {
+    ctx.shadowColor = '#ff3b30';
+    ctx.shadowBlur = 16 * s;
+  }
+  if (mat.id === 'glass' || mat.id === 'ice') ctx.globalAlpha = 0.82;
+  // Boxes keep their own colour under stress; only the glow marks the strain
+  // (a red stone block reads as TNT). Beams tint red instead.
+  ctx.fillStyle = mat.color;
+  ctx.fillRect(-w / 2, -h / 2, w, h);
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = mat.dark;
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(-w / 2, -h / 2, w, h);
+  if (mat.id === 'stone') {
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    for (let i = 0; i < 7; i++) {
+      const px = -w / 2 + 8 + ((i * 23) % (w - 16));
+      const py = -h / 2 + 8 + ((i * 17) % (h - 16));
+      ctx.beginPath();
+      ctx.arc(px, py, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  if (mat.id === 'glass' || mat.id === 'ice') {
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth = 2.5;
     ctx.beginPath();
-    ctx.moveTo(p.x, p.y + r);
-    ctx.quadraticCurveTo(p.x + 8, p.y + r + 26, p.x, p.y + r + 44);
+    ctx.moveTo(-w / 2 + 10, h / 2 - 8);
+    ctx.lineTo(w / 2 - 14, -h / 2 + 8);
     ctx.stroke();
   }
-  const grad = ctx.createRadialGradient(p.x - r * 0.35, p.y - r * 0.35, r * 0.1, p.x, p.y, r);
-  grad.addColorStop(0, '#ffffff');
-  grad.addColorStop(0.25, m.color);
-  grad.addColorStop(1, m.dark);
-  ctx.fillStyle = grad;
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = m.dark;
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  if (body.mat === 'wheel') {
-    ctx.fillStyle = '#9aa7b5';
+  if (mat.id === 'tnt') {
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold ${Math.round(h * 0.42)}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('TNT', 0, 1);
+    ctx.textBaseline = 'alphabetic';
+  }
+  if (mat.id === 'magnet') {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(-w / 2, -h / 2, w / 2, h);
+    ctx.fillStyle = '#e5484d';
+    ctx.font = `bold ${Math.round(h * 0.6)}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('N', 0, 1);
+    ctx.textBaseline = 'alphabetic';
+  }
+  if (mat.id === 'sandbag') {
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+    ctx.setLineDash([4, 4]);
+    ctx.strokeRect(-w / 2 + 5, -h / 2 + 5, w - 10, h - 10);
+    ctx.setLineDash([]);
+  }
+  ctx.restore();
+  // Pinned corners get a pin dot.
+  for (const p of body.points) {
+    if (p.inv === 0) {
+      ctx.fillStyle = '#f5b942';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#1a1206';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+  }
+}
+
+function drawBall(ctx, body) {
+  const p = body.points[0];
+  const mat = body.data.mat;
+  const r = body.radius;
+  ctx.save();
+  if (body.kind === 'wheel') {
+    ctx.fillStyle = '#1d1d24';
     ctx.beginPath();
-    ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = '#9aa7b5';
+    ctx.strokeStyle = '#45455a';
     ctx.lineWidth = 3;
-    const t = body.id * 1.7;
-    for (let i = 0; i < 3; i += 1) {
-      const a = t + (i * Math.PI * 2) / 3;
+    ctx.stroke();
+    ctx.fillStyle = '#8b8fa3';
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 8, 0, Math.PI * 2);
+    ctx.fill();
+    // Spokes rotate as the wheel rolls.
+    const spin = (body.data.spin += (p.x - p.ox) / r);
+    ctx.strokeStyle = '#c8ccd8';
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 3; i++) {
+      const a = spin + (i * Math.PI * 2) / 3;
       ctx.beginPath();
       ctx.moveTo(p.x, p.y);
       ctx.lineTo(p.x + Math.cos(a) * (r - 4), p.y + Math.sin(a) * (r - 4));
       ctx.stroke();
     }
-  }
-  if (body.mat === 'bowling') {
-    ctx.fillStyle = '#e5534b';
-    for (let i = 0; i < 3; i += 1) {
+  } else {
+    const g = ctx.createRadialGradient(p.x - r * 0.35, p.y - r * 0.4, r * 0.1, p.x, p.y, r);
+    g.addColorStop(0, '#ffffff');
+    g.addColorStop(0.25, mat.color);
+    g.addColorStop(1, mat.dark);
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.fill();
+    if (mat.id === 'bowling') {
+      ctx.fillStyle = '#d7dde8';
       ctx.beginPath();
-      ctx.arc(p.x - 6 + i * 6, p.y - 8, 2.5, 0, Math.PI * 2);
+      ctx.arc(p.x - 7, p.y - 8, 3, 0, Math.PI * 2);
+      ctx.arc(p.x + 2, p.y - 11, 3, 0, Math.PI * 2);
+      ctx.arc(p.x + 8, p.y - 4, 3, 0, Math.PI * 2);
       ctx.fill();
     }
-  }
-}
-
-function drawBeam(ctx, engine, body) {
-  const m = MATERIALS[body.mat];
-  const a = engine.points[body.pts[0]];
-  const b = engine.points[body.pts[1]];
-  if (body.mat === 'spring' || body.data.spring) {
-    ctx.strokeStyle = m.color;
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy) || 1;
-    const nx = (-dy / len) * 10;
-    const ny = (dx / len) * 10;
-    ctx.moveTo(a.x, a.y);
-    for (let i = 1; i < 8; i += 1) {
-      const t = i / 8;
-      const s = i % 2 === 0 ? 1 : -1;
-      ctx.lineTo(a.x + dx * t + nx * s, a.y + dy * t + ny * s);
-    }
-    ctx.lineTo(b.x, b.y);
-    ctx.stroke();
-    return;
-  }
-  ctx.strokeStyle = m.dark;
-  ctx.lineWidth = 12;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(a.x, a.y);
-  ctx.lineTo(b.x, b.y);
-  ctx.stroke();
-  ctx.strokeStyle = m.color;
-  ctx.lineWidth = 8;
-  ctx.beginPath();
-  ctx.moveTo(a.x, a.y);
-  ctx.lineTo(b.x, b.y);
-  ctx.stroke();
-  if (body.mat === 'wood') {
-    ctx.strokeStyle = 'rgba(90, 58, 26, 0.6)';
-    ctx.lineWidth = 1;
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    ctx.beginPath();
-    ctx.moveTo(a.x + dx * 0.25, a.y + dy * 0.25);
-    ctx.lineTo(b.x - dx * 0.25, b.y - dy * 0.25);
-    ctx.stroke();
-  }
-  if (body.mat === 'steel') {
-    ctx.fillStyle = m.dark;
-    for (const p of [a, b]) {
+    if (body.kind === 'balloon') {
+      // Knot + string under the balloon.
+      ctx.fillStyle = mat.dark;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
+      ctx.moveTo(p.x - 5, p.y + r - 2);
+      ctx.lineTo(p.x + 5, p.y + r - 2);
+      ctx.lineTo(p.x, p.y + r + 8);
       ctx.fill();
-    }
-  }
-}
-
-function drawRope(ctx, engine, body) {
-  ctx.strokeStyle = MATERIALS.rope.color;
-  ctx.lineWidth = 3;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  body.pts.forEach((pi, i) => {
-    const p = engine.points[pi];
-    if (i === 0) ctx.moveTo(p.x, p.y);
-    else ctx.lineTo(p.x, p.y);
-  });
-  ctx.stroke();
-}
-
-function drawStress(ctx, engine) {
-  for (const c of engine.constraints) {
-    if (!c.alive || !c.breakable) continue;
-    const ratio = c.strain / c.maxStrain;
-    if (ratio < 0.55) continue;
-    const a = engine.points[c.a];
-    const b = engine.points[c.b];
-    ctx.strokeStyle = ratio > 0.85 ? `rgba(255, 60, 40, ${0.5 + ratio * 0.4})` : `rgba(255, 170, 40, ${0.4 + ratio * 0.3})`;
-    ctx.lineWidth = 5;
-    ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.lineTo(b.x, b.y);
-    ctx.stroke();
-  }
-}
-
-function drawCannon(ctx) {
-  const x = 60;
-  const y = FIELD.groundY - 60;
-  ctx.fillStyle = '#2b2f38';
-  ctx.beginPath();
-  ctx.arc(x, y, 26, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#9aa7b5';
-  ctx.beginPath();
-  ctx.arc(x, y, 18, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#2b2f38';
-  ctx.beginPath();
-  ctx.arc(x, y, 8, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = PALETTE.muted;
-  ctx.font = `600 11px ${FONT}`;
-  ctx.textAlign = 'center';
-  ctx.fillText('CANNON', x, y + 40);
-}
-
-function drawGhosts(ctx, world) {
-  const { tools } = world;
-  const beam = tools.beamGhost();
-  if (beam) {
-    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
-    ctx.lineWidth = 8;
-    ctx.setLineDash([10, 6]);
-    ctx.beginPath();
-    ctx.moveTo(beam.x1, beam.y1);
-    ctx.lineTo(beam.x2, beam.y2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = PALETTE.text;
-    ctx.font = `600 12px ${FONT}`;
-    ctx.textAlign = 'left';
-    ctx.fillText(`${Math.round(beam.len / 100 * 10) / 10} m · ${MATERIALS[beam.material].label}`, beam.x2 + 8, beam.y2 - 8);
-  }
-  const wind = tools.windGhost();
-  if (wind) {
-    ctx.strokeStyle = '#7fd4ff';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(wind.x1, wind.y1);
-    ctx.lineTo(wind.x2, wind.y2);
-    ctx.stroke();
-  }
-  if (tools.state.wind.t > 0) {
-    ctx.strokeStyle = 'rgba(127, 212, 255, 0.7)';
-    ctx.lineWidth = 3;
-    for (let i = 0; i < 3; i += 1) {
-      const y = 140 + i * 60;
-      const x = 60 + ((world.time * 120 + i * 200) % 1100);
+      ctx.strokeStyle = '#e8dcc0';
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x + 46, y);
-      ctx.lineTo(x + 38, y - 6);
-      ctx.moveTo(x + 46, y);
-      ctx.lineTo(x + 38, y + 6);
+      ctx.moveTo(p.x, p.y + r + 8);
+      ctx.quadraticCurveTo(p.x + 8, p.y + r + 26, p.x - 2, p.y + r + 44);
       ctx.stroke();
     }
   }
-  if (tools.state.tool === 'cannon' && world.mouse && world.mouse.y > 72) {
-    const ox = 60;
-    const oy = FIELD.groundY - 60;
-    const dx = world.mouse.x - ox;
-    const dy = world.mouse.y - oy;
-    const d = Math.hypot(dx, dy) || 1;
-    const vx = (dx / d) * 1150;
-    const vy = (dy / d) * 1150;
-    ctx.fillStyle = 'rgba(255,255,255,0.8)';
-    for (let i = 1; i <= 10; i += 1) {
-      const t = i * 0.09;
-      const x = ox + vx * t;
-      const y = oy + vy * t + 700 * t * t;
-      if (y > FIELD.groundY) break;
-      ctx.beginPath();
-      ctx.arc(x, y, 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-  if (tools.state.tool === 'grab' && tools.state.grabPoint >= 0) {
-    const p = world.engine.points[tools.state.grabPoint];
-    ctx.strokeStyle = PALETTE.accent;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 14, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-}
-
-function drawPins(ctx, engine) {
-  ctx.fillStyle = PALETTE.accent;
-  for (const p of engine.points) {
-    if (!p.fixed) continue;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#1a2233';
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = PALETTE.accent;
-  }
-}
-
-function drawOverlay(ctx, world) {
-  if (world.screen === 'title') {
-    ctx.fillStyle = 'rgba(10, 14, 24, 0.72)';
-    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-    ctx.fillStyle = PALETTE.text;
-    ctx.font = `800 64px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.fillText('TUMBLEYARD', FIELD.width / 2, 240);
-    ctx.fillStyle = PALETTE.accent;
-    ctx.font = `600 20px ${FONT}`;
-    ctx.fillText('14 materials · 10 tools · 3 scored challenges · 1 custom verlet engine', FIELD.width / 2, 282);
-    ctx.fillStyle = PALETTE.text;
-    ctx.font = `400 16px ${FONT}`;
-    ctx.fillText('Build it. Break it. Launch it.', FIELD.width / 2, 316);
-    ctx.font = `400 14px ${FONT}`;
-    ctx.fillStyle = PALETTE.muted;
-    ctx.fillText('Drag to build beams · click to drop parts · 1–0 pick tools · Space pause · U undo · R reset', FIELD.width / 2, 352);
-    ctx.fillStyle = PALETTE.accent;
-    ctx.font = `700 18px ${FONT}`;
-    ctx.fillText('CLICK TO PLAY', FIELD.width / 2, 420);
-    return;
-  }
-  if (world.paused) {
-    ctx.fillStyle = 'rgba(10, 14, 24, 0.6)';
-    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-    ctx.fillStyle = PALETTE.text;
-    ctx.font = `800 40px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.fillText('PAUSED', FIELD.width / 2, FIELD.height / 2);
-    ctx.font = `400 15px ${FONT}`;
-    ctx.fillStyle = PALETTE.muted;
-    ctx.fillText('Press P or the Pause button to resume', FIELD.width / 2, FIELD.height / 2 + 32);
-  }
-}
-
-export function draw(ctx, world) {
-  const { engine } = world;
-  ctx.save();
-  if (world.shake > 0) {
-    ctx.translate((Math.random() - 0.5) * world.shake * 10, (Math.random() - 0.5) * world.shake * 8);
-  }
-  drawSky(ctx, world.time);
-  drawGround(ctx, world);
-  drawCannon(ctx);
-  for (const b of engine.bodies) {
-    if (!b.alive) continue;
-    if (b.kind === 'box') drawBox(ctx, engine, b);
-    else if (b.kind === 'ball') drawBall(ctx, engine, b);
-    else if (b.kind === 'beam') drawBeam(ctx, engine, b);
-    else if (b.kind === 'rope') drawRope(ctx, engine, b);
-  }
-  drawStress(ctx, engine);
-  drawPins(ctx, engine);
-  world.particles.draw(ctx);
-  drawGhosts(ctx, world);
   ctx.restore();
-  drawToolbar(ctx, world);
-  ctx.fillStyle = PALETTE.muted;
-  ctx.font = `600 11px ${FONT}`;
-  ctx.textAlign = 'right';
-  ctx.fillText(world.tools.state.gravity < 0 ? 'GRAVITY: UP' : 'GRAVITY: DOWN', FIELD.width - 12, FIELD.height - 10);
+}
+
+function drawRope(ctx, body) {
+  ctx.strokeStyle = body.data.mat.color;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(body.points[0].x, body.points[0].y);
+  for (const p of body.points.slice(1)) ctx.lineTo(p.x, p.y);
+  ctx.stroke();
+}
+
+function drawSpring(ctx, body) {
+  const [a, b] = body.points;
+  const coils = 7;
+  const dx = (b.x - a.x) / coils;
+  const dy = (b.y - a.y) / coils;
+  const nx = -dy;
+  const ny = dx;
+  const nl = Math.hypot(nx, ny) || 1;
+  ctx.strokeStyle = body.data.mat.color;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  for (let i = 1; i < coils; i++) {
+    const off = i % 2 === 0 ? 9 : -9;
+    ctx.lineTo(a.x + dx * i + (nx / nl) * off, a.y + dy * i + (ny / nl) * off);
+  }
+  ctx.lineTo(b.x, b.y);
+  ctx.stroke();
+}
+
+function drawBody(ctx, body) {
+  if (body.kind === 'beam' || body.kind === 'spring') {
+    if (body.kind === 'spring') drawSpring(ctx, body);
+    else drawBeam(ctx, body);
+  } else if (body.kind === 'box' || body.kind === 'tnt' || body.kind === 'magnet') {
+    drawBox(ctx, body);
+  } else if (body.kind === 'rope') {
+    drawRope(ctx, body);
+  } else {
+    drawBall(ctx, body);
+  }
+}
+
+// --- ghost + aim ---------------------------------------------------------
+
+function drawGhost(ctx, game) {
+  const g = game.toolbelt.ghost;
+  if (!g) return;
+  ctx.save();
+  ctx.strokeStyle = g.ok ? '#f5b942' : '#e5484d';
+  ctx.lineWidth = 3;
+  ctx.setLineDash([6, 4]);
+  ctx.beginPath();
+  ctx.moveTo(g.x1, g.y1);
+  ctx.lineTo(g.x2, g.y2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#f5b942';
+  ctx.font = 'bold 13px system-ui, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText(`bodies ${engine.bodies.filter((b) => b.alive).length} · points ${engine.points.length}`, 12, FIELD.height - 10);
-  drawOverlay(ctx, world);
+  ctx.fillText(`${g.len} px · ${g.angleDeg}°`, g.x2 + 8, g.y2 - 8);
+  ctx.restore();
+}
+
+function drawAim(ctx, game) {
+  const aim = game.toolbelt.aim;
+  if (!aim) return;
+  const dots = trajectoryDots(aim.x, aim.y);
+  ctx.fillStyle = 'rgba(245, 185, 66, 0.9)';
+  for (const d of dots) {
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// --- frame ---------------------------------------------------------------
+
+export function drawFrame(ctx, game) {
+  const w = game.world;
+  ctx.save();
+  if (w.shake > 0.3) {
+    const s = w.shake;
+    ctx.translate((game.rng() - 0.5) * s, (game.rng() - 0.5) * s);
+  }
+  drawSky(ctx, game);
+  drawGround(ctx);
+  drawTowerPad(ctx, game);
+  drawCannon(ctx, game);
+  for (const b of w.bodies) if (!b.dead) drawBody(ctx, b);
+  drawParticles(ctx, game.particles);
+  drawGhost(ctx, game);
+  drawAim(ctx, game);
+  ctx.restore();
 }
